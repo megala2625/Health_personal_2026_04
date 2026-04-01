@@ -1,0 +1,1020 @@
+import os
+
+BASE = "heart-diabetes-predictor"
+
+# ── All files and their content ───────────────────────────────
+FILES = {
+
+# ─────────────────────────────────────────
+# BACKEND
+# ─────────────────────────────────────────
+"backend/app.py": '''
+from flask import Flask
+from flask_cors import CORS
+from database.db import init_db
+from routes.auth import auth_bp
+from routes.predict import predict_bp
+from routes.feedback import feedback_bp
+from routes.history import history_bp
+from config import Config
+
+app = Flask(__name__)
+app.config.from_object(Config)
+CORS(app)
+
+app.register_blueprint(auth_bp,     url_prefix="/api/auth")
+app.register_blueprint(predict_bp,  url_prefix="/api/predict")
+app.register_blueprint(feedback_bp, url_prefix="/api/feedback")
+app.register_blueprint(history_bp,  url_prefix="/api/history")
+
+with app.app_context():
+    init_db()
+
+if __name__ == "__main__":
+    app.run(debug=True, port=5000)
+''',
+
+"backend/config.py": '''
+import os
+from dotenv import load_dotenv
+load_dotenv()
+
+class Config:
+    SECRET_KEY     = os.getenv("SECRET_KEY",     "supersecretkey")
+    MYSQL_HOST     = os.getenv("MYSQL_HOST",     "localhost")
+    MYSQL_USER     = os.getenv("MYSQL_USER",     "root")
+    MYSQL_PASSWORD = os.getenv("MYSQL_PASSWORD", "yourpassword")
+    MYSQL_DB       = os.getenv("MYSQL_DB",       "heartdiabetes_db")
+    JWT_SECRET     = os.getenv("JWT_SECRET",     "jwtsecret")
+''',
+
+"backend/requirements.txt": '''flask
+flask-cors
+flask-bcrypt
+pymysql
+python-dotenv
+xgboost
+pytorch-tabnet
+shap
+scikit-learn
+pandas
+numpy
+PyJWT
+''',
+
+".env": '''SECRET_KEY=supersecretkey
+MYSQL_HOST=localhost
+MYSQL_USER=root
+MYSQL_PASSWORD=yourpassword
+MYSQL_DB=heartdiabetes_db
+JWT_SECRET=jwtsecret
+''',
+
+# ─────────────────────────────────────────
+# DATABASE
+# ─────────────────────────────────────────
+"backend/database/__init__.py": "",
+
+"backend/database/db.py": '''
+import pymysql
+from flask import g, current_app
+
+def get_db():
+    if "db" not in g:
+        cfg = current_app.config
+        g.db = pymysql.connect(
+            host        = cfg["MYSQL_HOST"],
+            user        = cfg["MYSQL_USER"],
+            password    = cfg["MYSQL_PASSWORD"],
+            database    = cfg["MYSQL_DB"],
+            cursorclass = pymysql.cursors.DictCursor
+        )
+    return g.db
+
+def init_db():
+    import os
+    schema = os.path.join(os.path.dirname(__file__), "schema.sql")
+    db = get_db()
+    with open(schema, "r") as f:
+        for stmt in f.read().split(";"):
+            stmt = stmt.strip()
+            if stmt:
+                try:
+                    with db.cursor() as cur:
+                        cur.execute(stmt)
+                    db.commit()
+                except Exception:
+                    pass
+''',
+
+"backend/database/schema.sql": '''
+CREATE DATABASE IF NOT EXISTS heartdiabetes_db;
+USE heartdiabetes_db;
+
+CREATE TABLE IF NOT EXISTS users (
+    id            INT AUTO_INCREMENT PRIMARY KEY,
+    name          VARCHAR(100)        NOT NULL,
+    email         VARCHAR(150) UNIQUE NOT NULL,
+    password_hash VARCHAR(255)        NOT NULL,
+    role          ENUM("clinician","admin") DEFAULT "clinician",
+    created_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS predictions (
+    id               INT AUTO_INCREMENT PRIMARY KEY,
+    patient_id       VARCHAR(50),
+    age              INT,
+    sex              INT,
+    bmi              FLOAT,
+    glucose          FLOAT,
+    blood_pressure   FLOAT,
+    cholesterol      FLOAT,
+    smoking          INT,
+    exercise         INT,
+    family_history   INT,
+    ecg_result       INT,
+    heart_prob_xgb   FLOAT,
+    heart_prob_tab   FLOAT,
+    heart_prob_rule  FLOAT,
+    heart_prob_fused FLOAT,
+    heart_risk       INT,
+    diab_prob_xgb    FLOAT,
+    diab_prob_tab    FLOAT,
+    diab_prob_rule   FLOAT,
+    diab_prob_fused  FLOAT,
+    diabetes_risk    INT,
+    shap_heart       JSON,
+    shap_diabetes    JSON,
+    created_by       INT,
+    created_at       TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS feedback (
+    id                  INT AUTO_INCREMENT PRIMARY KEY,
+    prediction_id       INT,
+    clinician_id        INT,
+    clinician_heart     INT,
+    clinician_diabetes  INT,
+    heart_correct       BOOLEAN,
+    diab_correct        BOOLEAN,
+    note                TEXT,
+    created_at          TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS fusion_weights (
+    id         INT AUTO_INCREMENT PRIMARY KEY,
+    w_xgb      FLOAT DEFAULT 0.45,
+    w_tabnet   FLOAT DEFAULT 0.35,
+    w_rule     FLOAT DEFAULT 0.20,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+INSERT INTO fusion_weights (w_xgb, w_tabnet, w_rule) VALUES (0.45, 0.35, 0.20);
+''',
+
+# ─────────────────────────────────────────
+# ROUTES
+# ─────────────────────────────────────────
+"backend/routes/__init__.py": "",
+
+"backend/routes/auth.py": '''
+from flask import Blueprint, request, jsonify
+from flask_bcrypt import Bcrypt
+import jwt, datetime
+from database.db import get_db
+from config import Config
+
+auth_bp = Blueprint("auth", __name__)
+bcrypt  = Bcrypt()
+
+@auth_bp.route("/register", methods=["POST"])
+def register():
+    data   = request.json
+    db     = get_db()
+    hashed = bcrypt.generate_password_hash(data["password"]).decode("utf-8")
+    try:
+        with db.cursor() as cur:
+            cur.execute(
+                "INSERT INTO users (name,email,password_hash,role) VALUES (%s,%s,%s,%s)",
+                (data["name"], data["email"], hashed, data.get("role","clinician"))
+            )
+        db.commit()
+        return jsonify({"message": "Registered successfully"}), 201
+    except Exception as e:
+        return jsonify({"error": str(e)}), 400
+
+@auth_bp.route("/login", methods=["POST"])
+def login():
+    data = request.json
+    db   = get_db()
+    with db.cursor() as cur:
+        cur.execute("SELECT * FROM users WHERE email=%s", (data["email"],))
+        user = cur.fetchone()
+    if not user or not bcrypt.check_password_hash(user["password_hash"], data["password"]):
+        return jsonify({"error": "Invalid credentials"}), 401
+    token = jwt.encode({
+        "user_id": user["id"],
+        "role"   : user["role"],
+        "exp"    : datetime.datetime.utcnow() + datetime.timedelta(hours=8)
+    }, Config.JWT_SECRET, algorithm="HS256")
+    return jsonify({"token": token, "name": user["name"], "role": user["role"]})
+''',
+
+"backend/routes/predict.py": '''
+from flask import Blueprint, request, jsonify
+from models.predict import run_prediction
+from database.db import get_db
+import json
+
+predict_bp = Blueprint("predict", __name__)
+
+@predict_bp.route("/", methods=["POST"])
+def predict():
+    data   = request.json
+    result = run_prediction(data)
+    db     = get_db()
+    with db.cursor() as cur:
+        cur.execute("""
+            INSERT INTO predictions
+            (patient_id,age,sex,bmi,glucose,blood_pressure,cholesterol,
+             smoking,exercise,family_history,ecg_result,
+             heart_prob_xgb,heart_prob_tab,heart_prob_rule,heart_prob_fused,heart_risk,
+             diab_prob_xgb,diab_prob_tab,diab_prob_rule,diab_prob_fused,diabetes_risk,
+             shap_heart,shap_diabetes,created_by)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,
+                    %s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+        """, (
+            data.get("patient_id","ANON"),
+            data.get("age"),       data.get("sex"),
+            data.get("bmi"),       data.get("glucose"),
+            data.get("blood_pressure"), data.get("cholesterol"),
+            data.get("smoking"),   data.get("exercise"),
+            data.get("family_history"), data.get("ecg_result"),
+            result["heart"]["xgb"],    result["heart"]["tab"],
+            result["heart"]["rule"],   result["heart"]["fused"],
+            result["heart"]["risk"],
+            result["diabetes"]["xgb"], result["diabetes"]["tab"],
+            result["diabetes"]["rule"],result["diabetes"]["fused"],
+            result["diabetes"]["risk"],
+            json.dumps(result["shap_heart"]),
+            json.dumps(result["shap_diabetes"]),
+            data.get("created_by", 1)
+        ))
+        pred_id = cur.lastrowid
+    db.commit()
+    result["prediction_id"] = pred_id
+    return jsonify(result)
+''',
+
+"backend/routes/feedback.py": '''
+from flask import Blueprint, request, jsonify
+from database.db import get_db
+from models.fusion import update_weights_from_feedback
+
+feedback_bp = Blueprint("feedback", __name__)
+
+@feedback_bp.route("/", methods=["POST"])
+def submit_feedback():
+    data = request.json
+    db   = get_db()
+    with db.cursor() as cur:
+        cur.execute("SELECT heart_risk, diabetes_risk FROM predictions WHERE id=%s",
+                    (data["prediction_id"],))
+        pred = cur.fetchone()
+    if not pred:
+        return jsonify({"error": "Prediction not found"}), 404
+    h_correct = int(pred["heart_risk"])    == int(data["clinician_heart"])
+    d_correct = int(pred["diabetes_risk"]) == int(data["clinician_diabetes"])
+    with db.cursor() as cur:
+        cur.execute("""
+            INSERT INTO feedback
+            (prediction_id,clinician_id,clinician_heart,
+             clinician_diabetes,heart_correct,diab_correct,note)
+            VALUES (%s,%s,%s,%s,%s,%s,%s)
+        """, (data["prediction_id"], data["clinician_id"],
+              data["clinician_heart"], data["clinician_diabetes"],
+              h_correct, d_correct, data.get("note","")))
+    db.commit()
+    update_weights_from_feedback(db)
+    return jsonify({"message": "Feedback saved",
+                    "heart_correct": h_correct, "diab_correct": d_correct})
+
+@feedback_bp.route("/stats", methods=["GET"])
+def feedback_stats():
+    db = get_db()
+    with db.cursor() as cur:
+        cur.execute("""
+            SELECT COUNT(*) AS total,
+                   SUM(heart_correct) AS heart_ok,
+                   SUM(diab_correct)  AS diab_ok
+            FROM feedback
+        """)
+        row = cur.fetchone()
+    total = row["total"] or 1
+    return jsonify({
+        "total"         : row["total"],
+        "heart_accuracy": round((row["heart_ok"] or 0) / total * 100, 2),
+        "diab_accuracy" : round((row["diab_ok"]  or 0) / total * 100, 2)
+    })
+''',
+
+"backend/routes/history.py": '''
+from flask import Blueprint, jsonify
+from database.db import get_db
+
+history_bp = Blueprint("history", __name__)
+
+@history_bp.route("/", methods=["GET"])
+def get_history():
+    db = get_db()
+    with db.cursor() as cur:
+        cur.execute("""
+            SELECT id,patient_id,age,heart_risk,diabetes_risk,
+                   heart_prob_fused,diab_prob_fused,created_at
+            FROM predictions ORDER BY created_at DESC LIMIT 50
+        """)
+        rows = cur.fetchall()
+    return jsonify(rows)
+
+@history_bp.route("/<int:pred_id>", methods=["GET"])
+def get_single(pred_id):
+    db = get_db()
+    with db.cursor() as cur:
+        cur.execute("SELECT * FROM predictions WHERE id=%s", (pred_id,))
+        row = cur.fetchone()
+    if not row:
+        return jsonify({"error": "Not found"}), 404
+    return jsonify(row)
+''',
+
+# ─────────────────────────────────────────
+# ML MODELS
+# ─────────────────────────────────────────
+"backend/models/__init__.py": "",
+"backend/models/saved/.gitkeep": "",
+
+"backend/models/rule_based.py": '''
+import numpy as np, pandas as pd
+
+def rule_heart(X_scaled, scaler, feats):
+    df = pd.DataFrame(scaler.inverse_transform(X_scaled), columns=feats)
+    s  = 0.0
+    if "age"      in df: s += float(df["age"].iloc[0]      > 55)  * 0.25
+    if "chol"     in df: s += float(df["chol"].iloc[0]     > 240) * 0.20
+    if "trestbps" in df: s += float(df["trestbps"].iloc[0] > 140) * 0.20
+    if "thalach"  in df: s += float(df["thalach"].iloc[0]  < 120) * 0.15
+    if "oldpeak"  in df: s += float(df["oldpeak"].iloc[0]  > 2.0) * 0.20
+    return min(s, 1.0)
+
+def rule_diabetes(X_scaled, scaler, feats):
+    df = pd.DataFrame(scaler.inverse_transform(X_scaled), columns=feats)
+    s  = 0.0
+    if "glucose"       in df: s += float(df["glucose"].iloc[0]       > 140) * 0.40
+    if "bmi"           in df: s += float(df["bmi"].iloc[0]           > 30)  * 0.20
+    if "age"           in df: s += float(df["age"].iloc[0]           > 45)  * 0.15
+    if "insulin"       in df: s += float(df["insulin"].iloc[0]       > 200) * 0.15
+    if "bloodpressure" in df: s += float(df["bloodpressure"].iloc[0] > 80)  * 0.10
+    return min(s, 1.0)
+''',
+
+"backend/models/fusion.py": '''
+def dynamic_fusion(p_xgb, p_tab, p_rule,
+                   w_xgb=0.45, w_tab=0.35, w_rule=0.20):
+    return w_xgb * p_xgb + w_tab * p_tab + w_rule * p_rule
+
+def update_weights_from_feedback(db):
+    with db.cursor() as cur:
+        cur.execute("SELECT COUNT(*) AS total, SUM(heart_correct) AS ok FROM feedback")
+        row = cur.fetchone()
+    total = row["total"] or 1
+    acc   = (row["ok"] or 0) / total
+    if acc > 0.80:
+        w_xgb, w_tab, w_rule = 0.50, 0.30, 0.20
+    elif acc < 0.60:
+        w_xgb, w_tab, w_rule = 0.30, 0.45, 0.25
+    else:
+        w_xgb, w_tab, w_rule = 0.45, 0.35, 0.20
+    with db.cursor() as cur:
+        cur.execute(
+            "INSERT INTO fusion_weights (w_xgb,w_tabnet,w_rule) VALUES (%s,%s,%s)",
+            (w_xgb, w_tab, w_rule)
+        )
+    db.commit()
+''',
+
+"backend/models/shap_explain.py": '''
+import shap
+
+def explain(model, X_scaled, feat_names):
+    explainer = shap.TreeExplainer(model)
+    shap_vals = explainer.shap_values(X_scaled)[0]
+    result = sorted(
+        [{"feature": f, "shap": round(float(v), 4)}
+         for f, v in zip(feat_names, shap_vals)],
+        key=lambda x: abs(x["shap"]), reverse=True
+    )
+    return result[:6]
+''',
+
+"backend/models/predict.py": '''
+import pickle, numpy as np
+from pytorch_tabnet.tab_model import TabNetClassifier
+from models.rule_based import rule_heart, rule_diabetes
+from models.fusion import dynamic_fusion
+from models.shap_explain import explain
+
+SAVED = "models/saved/"
+
+with open(f"{SAVED}xgb_heart.pkl",    "rb") as f: xgb_h = pickle.load(f)
+with open(f"{SAVED}xgb_diabetes.pkl", "rb") as f: xgb_d = pickle.load(f)
+with open(f"{SAVED}scaler_heart.pkl", "rb") as f: sc_h  = pickle.load(f)
+with open(f"{SAVED}scaler_diab.pkl",  "rb") as f: sc_d  = pickle.load(f)
+
+tab_h = TabNetClassifier(); tab_h.load_model(f"{SAVED}tabnet_heart.zip")
+tab_d = TabNetClassifier(); tab_d.load_model(f"{SAVED}tabnet_diabetes.zip")
+
+HEART_FEATS = ["age","sex","cp","trestbps","chol","fbs",
+               "restecg","thalach","exang","oldpeak","slope","ca","thal"]
+DIAB_FEATS  = ["pregnancies","glucose","bloodpressure","skinthickness",
+               "insulin","bmi","diabetespedigreefunction","age"]
+
+def run_prediction(data):
+    h_vec = np.array([[data.get(f, 0) for f in HEART_FEATS]], dtype=float)
+    d_vec = np.array([[data.get(f, 0) for f in DIAB_FEATS]],  dtype=float)
+    h_s   = sc_h.transform(h_vec)
+    d_s   = sc_d.transform(d_vec)
+
+    p_xgb_h  = float(xgb_h.predict_proba(h_s)[0,1])
+    p_tab_h  = float(tab_h.predict_proba(h_s.astype(np.float32))[0,1])
+    p_rule_h = float(rule_heart(h_s, sc_h, HEART_FEATS))
+
+    p_xgb_d  = float(xgb_d.predict_proba(d_s)[0,1])
+    p_tab_d  = float(tab_d.predict_proba(d_s.astype(np.float32))[0,1])
+    p_rule_d = float(rule_diabetes(d_s, sc_d, DIAB_FEATS))
+
+    fused_h = dynamic_fusion(p_xgb_h, p_tab_h, p_rule_h)
+    fused_d = dynamic_fusion(p_xgb_d, p_tab_d, p_rule_d)
+
+    return {
+        "heart"   : {"xgb":round(p_xgb_h,4),"tab":round(p_tab_h,4),
+                     "rule":round(p_rule_h,4),"fused":round(fused_h,4),
+                     "risk":int(fused_h>=0.5)},
+        "diabetes": {"xgb":round(p_xgb_d,4),"tab":round(p_tab_d,4),
+                     "rule":round(p_rule_d,4),"fused":round(fused_d,4),
+                     "risk":int(fused_d>=0.5)},
+        "shap_heart"   : explain(xgb_h, h_s, HEART_FEATS),
+        "shap_diabetes": explain(xgb_d, d_s, DIAB_FEATS)
+    }
+''',
+
+"backend/models/train.py": '''
+import pandas as pd, numpy as np, pickle
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import StandardScaler
+from sklearn.utils import resample
+from xgboost import XGBClassifier
+from pytorch_tabnet.tab_model import TabNetClassifier
+
+SAVED = "models/saved/"
+
+def balance(df, col):
+    maj = df[df[col]==0]; mn = df[df[col]==1]
+    if len(mn)<len(maj): mn = resample(mn,replace=True,n_samples=len(maj),random_state=42)
+    else: maj = resample(maj,replace=True,n_samples=len(mn),random_state=42)
+    return pd.concat([maj,mn]).sample(frac=1,random_state=42).reset_index(drop=True)
+
+# ── Heart ─────────────────────────────────
+hdf = pd.read_csv("../../datasets/heart.csv")
+hdf.columns = hdf.columns.str.strip().str.lower()
+hdf["target"] = (hdf["target"]>0).astype(int)
+hdf = balance(hdf,"target")
+HFEATS = ["age","sex","cp","trestbps","chol","fbs",
+          "restecg","thalach","exang","oldpeak","slope","ca","thal"]
+Xh = hdf[HFEATS].values; yh = hdf["target"].values
+Xh_tr,Xh_te,yh_tr,yh_te = train_test_split(Xh,yh,test_size=0.2,random_state=42)
+sc_h = StandardScaler(); Xh_tr=sc_h.fit_transform(Xh_tr); Xh_te=sc_h.transform(Xh_te)
+
+xgb_h = XGBClassifier(n_estimators=200,max_depth=5,learning_rate=0.05,
+                       use_label_encoder=False,eval_metric="logloss",random_state=42)
+xgb_h.fit(Xh_tr,yh_tr)
+
+tab_h = TabNetClassifier(n_d=32,n_a=32,n_steps=5,verbose=0,seed=42)
+tab_h.fit(Xh_tr.astype(np.float32),yh_tr,
+          eval_set=[(Xh_te.astype(np.float32),yh_te)],
+          patience=20,max_epochs=200,batch_size=64)
+
+pickle.dump(xgb_h, open(f"{SAVED}xgb_heart.pkl","wb"))
+pickle.dump(sc_h,  open(f"{SAVED}scaler_heart.pkl","wb"))
+tab_h.save_model(f"{SAVED}tabnet_heart")
+print("Heart models saved.")
+
+# ── Diabetes ──────────────────────────────
+ddf = pd.read_csv("../../datasets/diabetes.csv")
+ddf.columns = ddf.columns.str.strip().str.lower()
+ZERO = ["glucose","bloodpressure","skinthickness","insulin","bmi"]
+for c in ZERO: ddf[c] = ddf[c].replace(0,np.nan)
+ddf.fillna(ddf.median(numeric_only=True),inplace=True)
+ddf = balance(ddf,"outcome")
+DFEATS = ["pregnancies","glucose","bloodpressure","skinthickness",
+          "insulin","bmi","diabetespedigreefunction","age"]
+Xd = ddf[DFEATS].values; yd = ddf["outcome"].values
+Xd_tr,Xd_te,yd_tr,yd_te = train_test_split(Xd,yd,test_size=0.2,random_state=42)
+sc_d = StandardScaler(); Xd_tr=sc_d.fit_transform(Xd_tr); Xd_te=sc_d.transform(Xd_te)
+
+xgb_d = XGBClassifier(n_estimators=200,max_depth=5,learning_rate=0.05,
+                       use_label_encoder=False,eval_metric="logloss",random_state=42)
+xgb_d.fit(Xd_tr,yd_tr)
+
+tab_d = TabNetClassifier(n_d=32,n_a=32,n_steps=5,verbose=0,seed=42)
+tab_d.fit(Xd_tr.astype(np.float32),yd_tr,
+          eval_set=[(Xd_te.astype(np.float32),yd_te)],
+          patience=20,max_epochs=200,batch_size=64)
+
+pickle.dump(xgb_d, open(f"{SAVED}xgb_diabetes.pkl","wb"))
+pickle.dump(sc_d,  open(f"{SAVED}scaler_diab.pkl","wb"))
+tab_d.save_model(f"{SAVED}tabnet_diabetes")
+print("Diabetes models saved.")
+print("All models trained and saved successfully!")
+''',
+
+# ─────────────────────────────────────────
+# FRONTEND
+# ─────────────────────────────────────────
+"frontend/package.json": '''{
+  "name": "heart-diabetes-predictor",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "react": "^18.2.0",
+    "react-dom": "^18.2.0",
+    "react-router-dom": "^6.11.0",
+    "axios": "^1.4.0",
+    "react-scripts": "5.0.1"
+  },
+  "scripts": {
+    "start": "react-scripts start",
+    "build": "react-scripts build"
+  },
+  "proxy": "http://localhost:5000",
+  "browserslist": {
+    "production": [">0.2%","not dead","not op_mini all"],
+    "development": ["last 1 chrome version","last 1 firefox version"]
+  }
+}
+''',
+
+"frontend/public/index.html": '''<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+    <title>HeartDiabetes AI</title>
+  </head>
+  <body>
+    <div id="root"></div>
+  </body>
+</html>
+''',
+
+"frontend/src/index.js": '''import React from "react";
+import ReactDOM from "react-dom/client";
+import App from "./App";
+import "./styles/App.css";
+
+const root = ReactDOM.createRoot(document.getElementById("root"));
+root.render(<React.StrictMode><App /></React.StrictMode>);
+''',
+
+"frontend/src/styles/App.css": '''* { box-sizing: border-box; margin: 0; padding: 0; }
+body { font-family: "Segoe UI", sans-serif; background: #f0f4f8; color: #333; }
+''',
+
+"frontend/src/App.js": '''import React from "react";
+import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
+import Navbar       from "./components/Navbar";
+import Login        from "./pages/Login";
+import Dashboard    from "./pages/Dashboard";
+import PatientForm  from "./pages/PatientForm";
+import Results      from "./pages/Results";
+import FeedbackPage from "./pages/FeedbackPage";
+import History      from "./pages/History";
+
+const PrivateRoute = ({ children }) => {
+  const token = localStorage.getItem("token");
+  return token ? children : <Navigate to="/login" />;
+};
+
+export default function App() {
+  return (
+    <BrowserRouter>
+      <Navbar />
+      <Routes>
+        <Route path="/login"    element={<Login />} />
+        <Route path="/"         element={<PrivateRoute><Dashboard /></PrivateRoute>} />
+        <Route path="/predict"  element={<PrivateRoute><PatientForm /></PrivateRoute>} />
+        <Route path="/results"  element={<PrivateRoute><Results /></PrivateRoute>} />
+        <Route path="/feedback" element={<PrivateRoute><FeedbackPage /></PrivateRoute>} />
+        <Route path="/history"  element={<PrivateRoute><History /></PrivateRoute>} />
+      </Routes>
+    </BrowserRouter>
+  );
+}
+''',
+
+"frontend/src/services/api.js": '''import axios from "axios";
+const api = axios.create({ baseURL: "http://localhost:5000/api" });
+api.interceptors.request.use(cfg => {
+  const token = localStorage.getItem("token");
+  if (token) cfg.headers.Authorization = `Bearer ${token}`;
+  return cfg;
+});
+export const login      = d  => api.post("/auth/login", d);
+export const register   = d  => api.post("/auth/register", d);
+export const predict    = d  => api.post("/predict/", d);
+export const submitFB   = d  => api.post("/feedback/", d);
+export const getFBStats = () => api.get("/feedback/stats");
+export const getHistory = () => api.get("/history/");
+export const getPred    = id => api.get(`/history/${id}`);
+''',
+
+"frontend/src/components/Navbar.jsx": '''import React from "react";
+import { Link, useNavigate } from "react-router-dom";
+const s = {
+  nav  : {display:"flex",justifyContent:"space-between",alignItems:"center",
+          background:"#1a1a2e",padding:"12px 24px",color:"#fff"},
+  brand: {fontWeight:"bold",fontSize:"1.2rem"},
+  links: {display:"flex",gap:"16px",alignItems:"center"},
+  a    : {color:"#a0c4ff",textDecoration:"none",fontSize:"0.95rem"},
+  btn  : {background:"#e63946",color:"#fff",border:"none",
+          padding:"6px 14px",borderRadius:"6px",cursor:"pointer"}
+};
+export default function Navbar() {
+  const nav = useNavigate();
+  const logout = () => { localStorage.clear(); nav("/login"); };
+  return (
+    <nav style={s.nav}>
+      <span style={s.brand}>❤️ HeartDiabetes AI</span>
+      <div style={s.links}>
+        <Link to="/"         style={s.a}>Dashboard</Link>
+        <Link to="/predict"  style={s.a}>New Patient</Link>
+        <Link to="/history"  style={s.a}>History</Link>
+        <Link to="/feedback" style={s.a}>Feedback</Link>
+        <button onClick={logout} style={s.btn}>Logout</button>
+      </div>
+    </nav>
+  );
+}
+''',
+
+"frontend/src/components/RiskCard.jsx": '''export default function RiskCard({title,fused,risk,xgb,tab,rule}) {
+  const color = risk ? "#e63946" : "#2a9d8f";
+  return (
+    <div style={{background:"#fff",borderRadius:"12px",padding:"24px",
+                 boxShadow:"0 2px 10px rgba(0,0,0,0.07)",borderTop:`4px solid ${color}`}}>
+      <h3 style={{margin:"0 0 16px"}}>{title}</h3>
+      <div style={{fontSize:"3rem",fontWeight:"bold",color,textAlign:"center",margin:"12px 0"}}>
+        {(fused*100).toFixed(1)}%
+      </div>
+      <div style={{textAlign:"center",marginBottom:"16px"}}>
+        <span style={{background:color,color:"#fff",padding:"6px 18px",
+                      borderRadius:"20px",fontWeight:"bold"}}>
+          {risk ? "⚠ HIGH RISK" : "✓ LOW RISK"}
+        </span>
+      </div>
+      <div style={{display:"grid",gridTemplateColumns:"1fr 1fr 1fr",gap:"8px",
+                   background:"#f8f9fa",borderRadius:"8px",padding:"12px"}}>
+        {[["XGBoost",xgb],["TabNet",tab],["Rule-Based",rule]].map(([l,v])=>(
+          <div key={l} style={{textAlign:"center"}}>
+            <div style={{fontSize:"0.75rem",color:"#888"}}>{l}</div>
+            <div style={{fontWeight:"bold"}}>{(v*100).toFixed(1)}%</div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+''',
+
+"frontend/src/components/ShapChart.jsx": '''export default function ShapChart({title,data,color}) {
+  const max = Math.max(...data.map(d=>Math.abs(d.shap)));
+  return (
+    <div style={{background:"#fff",borderRadius:"12px",padding:"24px",
+                 boxShadow:"0 2px 10px rgba(0,0,0,0.07)"}}>
+      <h3 style={{marginBottom:"16px"}}>{title}</h3>
+      {data.map((d,i)=>(
+        <div key={i} style={{marginBottom:"10px"}}>
+          <div style={{display:"flex",justifyContent:"space-between",
+                       fontSize:"0.85rem",marginBottom:"3px"}}>
+            <span style={{fontWeight:"500"}}>{d.feature}</span>
+            <span style={{color:d.shap>0?"#e63946":"#2a9d8f",fontWeight:"bold"}}>
+              {d.shap>0?"↑":"↓"} {Math.abs(d.shap).toFixed(4)}
+            </span>
+          </div>
+          <div style={{background:"#eee",borderRadius:"4px",height:"8px"}}>
+            <div style={{width:`${(Math.abs(d.shap)/max)*100}%`,
+                         background:d.shap>0?"#e63946":"#2a9d8f",
+                         height:"8px",borderRadius:"4px"}}/>
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+''',
+
+"frontend/src/components/FusionWeights.jsx": '''export default function FusionWeights({w_xgb=45,w_tab=35,w_rule=20}) {
+  return (
+    <div style={{background:"#fff",borderRadius:"12px",padding:"20px",
+                 boxShadow:"0 2px 10px rgba(0,0,0,0.07)",margin:"16px 0"}}>
+      <h4 style={{margin:"0 0 12px"}}>⚖️ Dynamic Fusion Weights</h4>
+      <div style={{display:"flex",gap:"16px"}}>
+        {[["XGBoost",w_xgb,"#1a1a2e"],["TabNet",w_tab,"#457b9d"],
+          ["Rule-Based",w_rule,"#2a9d8f"]].map(([l,v,c])=>(
+          <div key={l} style={{flex:1,textAlign:"center",background:"#f8f9fa",
+                               borderRadius:"8px",padding:"12px",borderBottom:`3px solid ${c}`}}>
+            <div style={{fontSize:"0.8rem",color:"#666"}}>{l}</div>
+            <div style={{fontSize:"1.6rem",fontWeight:"bold",color:c}}>{v}%</div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+''',
+
+"frontend/src/pages/Login.jsx": '''import React,{useState} from "react";
+import {useNavigate} from "react-router-dom";
+import {login} from "../services/api";
+const s={wrap:{minHeight:"100vh",display:"flex",alignItems:"center",
+               justifyContent:"center",background:"#f0f4f8"},
+         card:{background:"#fff",padding:"40px",borderRadius:"12px",
+               boxShadow:"0 4px 20px rgba(0,0,0,0.1)",width:"340px"},
+         inp :{width:"100%",padding:"10px",margin:"8px 0",borderRadius:"6px",
+               border:"1px solid #ddd",boxSizing:"border-box",fontSize:"0.95rem"},
+         btn :{width:"100%",padding:"12px",background:"#1a1a2e",color:"#fff",
+               border:"none",borderRadius:"6px",fontSize:"1rem",cursor:"pointer",marginTop:"8px"},
+         err :{color:"red",textAlign:"center",fontSize:"0.9rem"}};
+export default function Login(){
+  const [form,setForm]=useState({email:"",password:""});
+  const [err,setErr]=useState("");
+  const nav=useNavigate();
+  const handleSubmit=async e=>{
+    e.preventDefault();
+    try{const res=await login(form);
+      localStorage.setItem("token",res.data.token);
+      localStorage.setItem("name",res.data.name);
+      localStorage.setItem("role",res.data.role);
+      nav("/");}catch{setErr("Invalid email or password");}};
+  return(<div style={s.wrap}><div style={s.card}>
+    <h2 style={{textAlign:"center",color:"#1a1a2e",marginBottom:"4px"}}>❤️ HeartDiabetes AI</h2>
+    <p style={{textAlign:"center",color:"#666",marginBottom:"20px"}}>Clinician Login</p>
+    {err&&<p style={s.err}>{err}</p>}
+    <form onSubmit={handleSubmit}>
+      <input style={s.inp} placeholder="Email" value={form.email}
+        onChange={e=>setForm({...form,email:e.target.value})}/>
+      <input style={s.inp} type="password" placeholder="Password" value={form.password}
+        onChange={e=>setForm({...form,password:e.target.value})}/>
+      <button style={s.btn} type="submit">Login</button>
+    </form></div></div>);}
+''',
+
+"frontend/src/pages/Dashboard.jsx": '''import React,{useEffect,useState} from "react";
+import {getFBStats,getHistory} from "../services/api";
+import {useNavigate} from "react-router-dom";
+const d={wrap:{padding:"24px 40px",background:"#f0f4f8",minHeight:"100vh"},
+         grid:{display:"grid",gridTemplateColumns:"repeat(4,1fr)",gap:"16px",margin:"20px 0"},
+         card:{background:"#fff",padding:"20px",borderRadius:"10px",boxShadow:"0 2px 10px rgba(0,0,0,0.07)"},
+         btn :{background:"#1a1a2e",color:"#fff",padding:"12px 24px",border:"none",
+               borderRadius:"8px",cursor:"pointer",fontSize:"1rem",marginBottom:"24px"},
+         table:{width:"100%",borderCollapse:"collapse",background:"#fff",borderRadius:"10px",
+                overflow:"hidden",boxShadow:"0 2px 10px rgba(0,0,0,0.07)"},
+         th:{background:"#1a1a2e",color:"#fff"},thcell:{padding:"12px 16px",textAlign:"left"},
+         tr:{borderBottom:"1px solid #eee"},td:{padding:"12px 16px",fontSize:"0.9rem"},
+         badge:{color:"#fff",padding:"4px 10px",borderRadius:"12px",fontSize:"0.8rem",fontWeight:"bold"}};
+export default function Dashboard(){
+  const [stats,setStats]=useState(null);
+  const [history,setHistory]=useState([]);
+  const nav=useNavigate();
+  useEffect(()=>{getFBStats().then(r=>setStats(r.data));
+    getHistory().then(r=>setHistory(r.data.slice(0,5)));
+  },[]);
+  return(<div style={d.wrap}>
+    <h2>Welcome, {localStorage.getItem("name")} 👋</h2>
+    <div style={d.grid}>
+      {[{label:"Total Predictions",val:history.length,color:"#1a1a2e"},
+        {label:"Heart Accuracy",val:stats?`${stats.heart_accuracy}%`:"—",color:"#e63946"},
+        {label:"Diabetes Accuracy",val:stats?`${stats.diab_accuracy}%`:"—",color:"#2a9d8f"},
+        {label:"Feedback Reviews",val:stats?stats.total:"—",color:"#457b9d"}]
+        .map((c,i)=>(
+        <div key={i} style={{...d.card,borderTop:`4px solid ${c.color}`}}>
+          <p style={{color:"#666",fontSize:"0.85rem",marginBottom:"8px"}}>{c.label}</p>
+          <h3 style={{color:c.color,fontSize:"2rem",margin:0}}>{c.val}</h3>
+        </div>))}
+    </div>
+    <button style={d.btn} onClick={()=>nav("/predict")}>+ New Patient Prediction</button>
+    <h3>Recent Predictions</h3>
+    <table style={d.table}><thead><tr style={d.th}>
+      {["Patient ID","Age","Heart Risk","Diabetes Risk","Date"].map(h=>(
+        <th key={h} style={d.thcell}>{h}</th>))}
+    </tr></thead><tbody>
+      {history.map(r=>(<tr key={r.id} style={d.tr}>
+        <td style={d.td}>{r.patient_id}</td>
+        <td style={d.td}>{r.age}</td>
+        <td style={d.td}><span style={{...d.badge,background:r.heart_risk?"#e63946":"#2a9d8f"}}>
+          {r.heart_risk?"HIGH":"LOW"}</span></td>
+        <td style={d.td}><span style={{...d.badge,background:r.diabetes_risk?"#e63946":"#2a9d8f"}}>
+          {r.diabetes_risk?"HIGH":"LOW"}</span></td>
+        <td style={d.td}>{new Date(r.created_at).toLocaleDateString()}</td>
+      </tr>))}
+    </tbody></table></div>);}
+''',
+
+"frontend/src/pages/PatientForm.jsx": '''import React,{useState} from "react";
+import {predict} from "../services/api";
+import {useNavigate} from "react-router-dom";
+const FIELDS=[
+  {name:"patient_id",label:"Patient ID",type:"text"},
+  {name:"age",label:"Age",type:"number"},{name:"sex",label:"Sex (1=M,0=F)",type:"number"},
+  {name:"cp",label:"Chest Pain Type",type:"number"},{name:"trestbps",label:"Resting BP",type:"number"},
+  {name:"chol",label:"Cholesterol",type:"number"},{name:"fbs",label:"Fasting Blood Sugar",type:"number"},
+  {name:"restecg",label:"Resting ECG",type:"number"},{name:"thalach",label:"Max Heart Rate",type:"number"},
+  {name:"exang",label:"Exercise Angina",type:"number"},{name:"oldpeak",label:"Oldpeak",type:"number"},
+  {name:"slope",label:"Slope",type:"number"},{name:"ca",label:"Major Vessels",type:"number"},
+  {name:"thal",label:"Thal",type:"number"},{name:"glucose",label:"Glucose",type:"number"},
+  {name:"bloodpressure",label:"Blood Pressure",type:"number"},
+  {name:"skinthickness",label:"Skin Thickness",type:"number"},
+  {name:"insulin",label:"Insulin",type:"number"},{name:"bmi",label:"BMI",type:"number"},
+  {name:"diabetespedigreefunction",label:"Diabetes Pedigree",type:"number"},
+  {name:"pregnancies",label:"Pregnancies",type:"number"}];
+const p={wrap:{padding:"24px 40px",background:"#f0f4f8",minHeight:"100vh"},
+         form:{background:"#fff",padding:"28px",borderRadius:"12px",boxShadow:"0 2px 10px rgba(0,0,0,0.07)"},
+         grid:{display:"grid",gridTemplateColumns:"repeat(3,1fr)",gap:"16px"},
+         field:{display:"flex",flexDirection:"column"},
+         label:{fontSize:"0.82rem",color:"#555",marginBottom:"4px"},
+         inp:{padding:"9px",border:"1px solid #ddd",borderRadius:"6px",fontSize:"0.9rem"},
+         btn:{marginTop:"24px",background:"#1a1a2e",color:"#fff",padding:"12px 32px",
+              border:"none",borderRadius:"8px",fontSize:"1rem",cursor:"pointer"}};
+export default function PatientForm(){
+  const [form,setForm]=useState({});const [load,setLoad]=useState(false);
+  const nav=useNavigate();
+  const handleChange=e=>setForm({...form,[e.target.name]:e.target.value});
+  const handleSubmit=async e=>{e.preventDefault();setLoad(true);
+    try{const res=await predict({...form,created_by:1});
+      nav("/results",{state:{result:res.data,inputs:form}});}
+    catch{alert("Prediction failed.");}finally{setLoad(false);}};
+  return(<div style={p.wrap}><h2>🩺 Patient Data Entry</h2>
+    <form onSubmit={handleSubmit} style={p.form}>
+      <div style={p.grid}>{FIELDS.map(f=>(
+        <div key={f.name} style={p.field}>
+          <label style={p.label}>{f.label}</label>
+          <input style={p.inp} name={f.name} type={f.type}
+            value={form[f.name]||""} onChange={handleChange} required/>
+        </div>))}
+      </div>
+      <button style={p.btn} type="submit" disabled={load}>
+        {load?"Predicting...":"🔍 Run Prediction"}</button>
+    </form></div>);}
+''',
+
+"frontend/src/pages/Results.jsx": '''import React from "react";
+import {useLocation,useNavigate} from "react-router-dom";
+import RiskCard from "../components/RiskCard";
+import ShapChart from "../components/ShapChart";
+import FusionWeights from "../components/FusionWeights";
+const r={wrap:{padding:"24px 40px",background:"#f0f4f8",minHeight:"100vh"},
+         grid:{display:"grid",gridTemplateColumns:"1fr 1fr",gap:"20px",margin:"20px 0"},
+         btn:{background:"#457b9d",color:"#fff",padding:"12px 28px",border:"none",
+              borderRadius:"8px",fontSize:"1rem",cursor:"pointer",marginTop:"12px"}};
+export default function Results(){
+  const {state}=useLocation();const nav=useNavigate();
+  if(!state)return<p>No results.<button onClick={()=>nav("/predict")}>Go Back</button></p>;
+  const {result}=state;
+  return(<div style={r.wrap}><h2>📊 Prediction Results</h2>
+    <div style={r.grid}>
+      <RiskCard title="❤️ Heart Attack Risk" fused={result.heart.fused}
+        risk={result.heart.risk} xgb={result.heart.xgb}
+        tab={result.heart.tab} rule={result.heart.rule}/>
+      <RiskCard title="🩸 Diabetes Risk" fused={result.diabetes.fused}
+        risk={result.diabetes.risk} xgb={result.diabetes.xgb}
+        tab={result.diabetes.tab} rule={result.diabetes.rule}/>
+    </div>
+    <FusionWeights/>
+    <div style={r.grid}>
+      <ShapChart title="Heart SHAP" data={result.shap_heart} color="#e63946"/>
+      <ShapChart title="Diabetes SHAP" data={result.shap_diabetes} color="#2a9d8f"/>
+    </div>
+    <button style={r.btn}
+      onClick={()=>nav("/feedback",{state:{prediction_id:result.prediction_id}})}>
+      ✍️ Submit Clinician Feedback</button></div>);}
+''',
+
+"frontend/src/pages/FeedbackPage.jsx": '''import React,{useState} from "react";
+import {useLocation,useNavigate} from "react-router-dom";
+import {submitFB} from "../services/api";
+const fb={wrap:{padding:"40px",background:"#f0f4f8",minHeight:"100vh",
+                display:"flex",justifyContent:"center"},
+          card:{background:"#fff",padding:"32px",borderRadius:"12px",
+                boxShadow:"0 2px 10px rgba(0,0,0,0.07)",width:"480px",height:"fit-content"},
+          label:{display:"block",fontSize:"0.85rem",color:"#555",marginBottom:"4px",marginTop:"14px"},
+          inp:{width:"100%",padding:"10px",border:"1px solid #ddd",borderRadius:"6px",
+               fontSize:"0.9rem",boxSizing:"border-box"},
+          btn:{marginTop:"20px",width:"100%",background:"#1a1a2e",color:"#fff",
+               padding:"12px",border:"none",borderRadius:"8px",fontSize:"1rem",cursor:"pointer"}};
+export default function FeedbackPage(){
+  const {state}=useLocation();const nav=useNavigate();
+  const [form,setForm]=useState({clinician_heart:"",clinician_diabetes:"",note:""});
+  const [done,setDone]=useState(false);
+  const handleSubmit=async e=>{e.preventDefault();
+    await submitFB({prediction_id:state?.prediction_id,clinician_id:1,
+      clinician_heart:Number(form.clinician_heart),
+      clinician_diabetes:Number(form.clinician_diabetes),note:form.note});
+    setDone(true);setTimeout(()=>nav("/"),2000);};
+  return(<div style={fb.wrap}><div style={fb.card}>
+    <h2>✍️ Clinician Feedback</h2>
+    <p style={{color:"#666"}}>Review the prediction and provide your assessment.</p>
+    {done?<p style={{color:"green",fontWeight:"bold",textAlign:"center"}}>
+      ✓ Feedback submitted! Redirecting...</p>:
+    <form onSubmit={handleSubmit}>
+      <label style={fb.label}>Heart Attack Assessment</label>
+      <select style={fb.inp} required value={form.clinician_heart}
+        onChange={e=>setForm({...form,clinician_heart:e.target.value})}>
+        <option value="">-- Select --</option>
+        <option value="1">HIGH RISK</option><option value="0">LOW RISK</option>
+      </select>
+      <label style={fb.label}>Diabetes Assessment</label>
+      <select style={fb.inp} required value={form.clinician_diabetes}
+        onChange={e=>setForm({...form,clinician_diabetes:e.target.value})}>
+        <option value="">-- Select --</option>
+        <option value="1">HIGH RISK</option><option value="0">LOW RISK</option>
+      </select>
+      <label style={fb.label}>Clinical Notes (optional)</label>
+      <textarea style={{...fb.inp,height:"80px",resize:"vertical"}}
+        value={form.note} onChange={e=>setForm({...form,note:e.target.value})}
+        placeholder="e.g. ECG showed ST elevation..."/>
+      <button style={fb.btn} type="submit">Submit Feedback</button>
+    </form>}
+  </div></div>);}
+''',
+
+"frontend/src/pages/History.jsx": '''import React,{useEffect,useState} from "react";
+import {getHistory} from "../services/api";
+const s={wrap:{padding:"24px 40px",background:"#f0f4f8",minHeight:"100vh"},
+         table:{width:"100%",borderCollapse:"collapse",background:"#fff",borderRadius:"10px",
+                overflow:"hidden",boxShadow:"0 2px 10px rgba(0,0,0,0.07)"},
+         th:{background:"#1a1a2e",color:"#fff"},thcell:{padding:"12px 16px",textAlign:"left"},
+         tr:{borderBottom:"1px solid #eee"},td:{padding:"12px 16px",fontSize:"0.9rem"},
+         badge:{color:"#fff",padding:"4px 10px",borderRadius:"12px",fontSize:"0.8rem",fontWeight:"bold"}};
+export default function History(){
+  const [rows,setRows]=useState([]);
+  useEffect(()=>{getHistory().then(r=>setRows(r.data));},[]);
+  return(<div style={s.wrap}><h2>📋 Prediction History</h2>
+    <table style={s.table}><thead><tr style={s.th}>
+      {["ID","Patient","Age","Heart Risk","Diabetes Risk","Heart %","Diabetes %","Date"]
+        .map(h=><th key={h} style={s.thcell}>{h}</th>)}
+    </tr></thead><tbody>
+      {rows.map(r=><tr key={r.id} style={s.tr}>
+        <td style={s.td}>{r.id}</td>
+        <td style={s.td}>{r.patient_id}</td>
+        <td style={s.td}>{r.age}</td>
+        <td style={s.td}><span style={{...s.badge,background:r.heart_risk?"#e63946":"#2a9d8f"}}>
+          {r.heart_risk?"HIGH":"LOW"}</span></td>
+        <td style={s.td}><span style={{...s.badge,background:r.diabetes_risk?"#e63946":"#2a9d8f"}}>
+          {r.diabetes_risk?"HIGH":"LOW"}</span></td>
+        <td style={s.td}>{r.heart_prob_fused?(r.heart_prob_fused*100).toFixed(1)+"%":"—"}</td>
+        <td style={s.td}>{r.diab_prob_fused?(r.diab_prob_fused*100).toFixed(1)+"%":"—"}</td>
+        <td style={s.td}>{new Date(r.created_at).toLocaleDateString()}</td>
+      </tr>)}
+    </tbody></table></div>);}
+''',
+
+"datasets/.gitkeep": "",
+"README.md": """# HeartDiabetes AI — Full Stack Project
+
+## Setup
+1. Add heart.csv and diabetes.csv to datasets/
+2. Run: cd backend && pip install -r requirements.txt
+3. Run: python models/train.py
+4. Setup MySQL: source backend/database/schema.sql
+5. Edit .env with your MySQL credentials
+6. Run backend: python app.py
+7. Run frontend: cd frontend && npm install && npm start
+"""
+}
+
+# ── Create all folders and files ─────────────────────────────
+print(f"Creating project: {BASE}/")
+for path, content in FILES.items():
+    full_path = os.path.join(BASE, path)
+    os.makedirs(os.path.dirname(full_path), exist_ok=True)
+    with open(full_path, "w", encoding="utf-8") as f:
+        f.write(content.lstrip("\n"))
+    print(f"  ✓ Created: {path}")
+
+print(f"\n✅ Project generated successfully at '{BASE}/'")
+print("📌 Next steps:")
+print("  1. cd heart-diabetes-predictor")
+print("  2. Add heart.csv + diabetes.csv to datasets/")
+print("  3. cd backend && pip install -r requirements.txt")
+print("  4. python models/train.py")
+print("  5. python app.py")
+print("  6. cd ../frontend && npm install && npm start")
